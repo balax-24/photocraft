@@ -9,7 +9,8 @@
 use std::sync::Arc;
 
 use craft::host::Host;
-use craft::i18n::Lang;
+use craft::i18n::matcher::Matcher;
+use craft::i18n::{Collator, Folder, Lang};
 use craft::theme::Rgba;
 use craft::theme::variant::Tone;
 use craft::ui::contract::Bind;
@@ -18,12 +19,12 @@ use craft::ui::dialog::{Alert, DialogId, DialogResult, DialogStack, StackDialog,
 use craft::ui::patterns::preferences::PrefValue;
 use craft::ui::patterns::preferences::{
     Closed, PageInfo, PreferencesDraft, PreferencesLayout, PreferencesModel, PreferencesState, PreferencesWindow, RowKind, SettingsDocument, SettingsDraft,
-    StandardPage,
+    StandardPage, Suggestion, results,
 };
 use craft::ui::runtime::env::{Label, Word, Words, WordsOverride, with_env};
 use craft::ui::runtime::memory::SaveKey;
 use craft::ui::runtime::requests::ColorRequest;
-use photocraft_engine::prefs::{GuidesGridAndSlices, SECTIONS, TransparencyAndGamut, Workspace};
+use photocraft_engine::prefs::{AppearanceMode, GuidesGridAndSlices, Interface, SECTIONS, TransparencyAndGamut, Workspace};
 use serde_json::{Value, json};
 
 use super::custom_rows::{PrefsCustom, RangeNotice};
@@ -143,12 +144,16 @@ pub(crate) struct PrefsDialog {
     saved_rev: u64,
     /// The language the document's labels are in: the draft's language, which previews before Apply.
     labels: Lang,
+    /// The app's own language, whose rules the window's search matches and sorts by whatever the draft previews.
+    host_lang: Lang,
     /// Cached framework words for that same draft language, including the footer and window title.
     words: Arc<Words>,
     /// What the custom rows read from the app, as of the last `feed`.
     custom: PrefsCustom,
     /// The colour row whose swatch was pressed, until `take` opens the picker for it.
     pick: Option<ColorRequest>,
+    /// The transparency grid pair shown when its picker opened: a preset saved meanwhile does not mix into the edit.
+    grid_pair: Option<[[u8; 3]; 2]>,
     /// A typed value a custom row could not keep, until `take` opens its alert.
     range_alert: Option<RangeNotice>,
     /// "Do not append copy" was ticked in a pass, until `take` opens its warning.
@@ -177,6 +182,14 @@ impl PrefsDialog {
         }
     }
 
+    /// Every setting the search text matches, in the order the search's results panel lists them.
+    fn results(&self) -> Vec<Suggestion> {
+        let Some(doc) = self.doc.as_ref().filter(|_| !self.state.search.trim().is_empty()) else { return Vec::new() };
+        let code = crate::i18n::framework_i18n().code(self.host_lang);
+        let collator = Collator::new(code);
+        results(&doc.pages(), &Matcher::new(&Folder::new(code), self.state.search.trim()), |a, b| collator.compare(a, b))
+    }
+
     /// Applies the draft as the Apply button does. `Err` when a colour picker the window opened is still open or the
     /// draft doesn't fit the settings; the message also shows in the window's footer.
     fn apply(&mut self) -> Result<(), String> {
@@ -198,10 +211,11 @@ impl PrefsDialog {
             let _ = doc.rebase(pages);
             self.saved_rev = rev;
         }
+        self.host_lang = host.lang();
         // The draft's language previews inside the window; the main window keeps the committed one.
         let wanted = draft_language(&doc).map_or_else(|| host.lang(), |code| language_of(host, &code));
         if wanted != self.labels {
-            doc = doc.pages(preference_pages(wanted));
+            doc = doc.pages(pages_with_agents(wanted, &self.custom, host));
             doc.relabel(&host.with_lang(wanted));
             self.labels = wanted;
             self.words = Arc::new(Words::from_i18n(Arc::clone(crate::i18n::framework_i18n()), wanted));
@@ -226,6 +240,7 @@ impl StackDialog for PrefsDialog {
     fn show(&mut self, ui: &mut egui::Ui, _stack: &DialogStack) -> Option<DialogResult<PrefsAnswer>> {
         let doc = self.doc.take()?;
         let overlay_before = draft_overlay_key(doc.draft());
+        let theme_before = theme_picks(doc.draft());
         let no_copy_before = no_copy(doc.draft());
         let mut with_custom = doc.custom(self.custom.clone());
         // Relabeling the document covers its rows, but the framework draws its footer/title from Env.
@@ -243,7 +258,8 @@ impl StackDialog for PrefsDialog {
                     .show(ui, &mut with_custom)
             },
         );
-        if out.closed.is_some() || draft_overlay_key(with_custom.draft()) != overlay_before {
+        // The next frame starts in the theme picked in this one (`framework_before_input`).
+        if out.closed.is_some() || draft_overlay_key(with_custom.draft()) != overlay_before || theme_picks(with_custom.draft()) != theme_before {
             ui.ctx().request_repaint();
         }
         // Only a tick in the window warns: `prefs.set` and a rebase change the draft outside a pass.
@@ -273,6 +289,8 @@ impl StackDialog for PrefsDialog {
     }
 
     fn json_fields(&self) -> Option<Value> {
+        let results: Vec<Value> =
+            self.results().iter().map(|found| json!({"page": found.page, "key": found.key, "label": found.label, "description": found.description})).collect();
         let mut values = self.doc.as_ref()?.draft().to::<Value>()?;
         if let Some(general) = values.get_mut("general").and_then(Value::as_object_mut) {
             general.remove("resetWarningDialogs");
@@ -283,7 +301,7 @@ impl StackDialog for PrefsDialog {
             notifications.remove("intro");
             notifications.remove("systemAlerts");
         }
-        Some(json!({"values": values, "page": self.state.selected, "search": self.state.search}))
+        Some(json!({"values": values, "page": self.state.selected, "search": self.state.search, "results": results}))
     }
 
     fn set_json_field(&mut self, ctx: &egui::Context, field: &str, mut value: Value) -> Result<(), String> {
@@ -304,6 +322,15 @@ impl StackDialog for PrefsDialog {
             }
             "search" => {
                 value.as_str().ok_or("`search` is not valid: not text")?.clone_into(&mut self.state.search);
+                Ok(())
+            }
+            // One of `results`, by its key: what a pick in the search's results panel does (#25898).
+            "result" => {
+                let key = value.as_str().ok_or("`result` is not valid: not text")?;
+                let found = self.results().into_iter().find(|found| found.key == key);
+                let found = found.ok_or_else(|| format!("`{key}` is not one of the `results` of the search"))?;
+                self.state.pick_result(&found.page, &found.key);
+                ctx.request_repaint();
                 Ok(())
             }
             _ => Err(format!("the Preferences window has no field `{field}`")),
@@ -338,6 +365,51 @@ fn draft_large_tabs(draft: &SettingsDraft) -> Option<bool> {
 /// The open draft of the canvas checkerboard. Gamut warnings use the saved settings.
 pub(crate) fn transparency_grid_preview(app: &PhotocraftApp) -> Option<TransparencyAndGamut> {
     app.framework.dialogs.get::<PrefsDialog>()?.doc.as_ref()?.draft().get("transparencyAndGamut")
+}
+
+/// The appearance mode and themes picked in the open Preferences window and not saved yet; `None` for one not edited.
+#[derive(PartialEq)]
+pub(super) struct ThemePreview {
+    mode: Option<AppearanceMode>,
+    light: Option<String>,
+    dark: Option<String>,
+}
+
+impl ThemePreview {
+    /// `saved` with the picks over it. What was not picked stays the saved value, so a theme change made elsewhere
+    /// while the window is open shows at once, also before the window's document has followed it (#11120).
+    pub(super) fn over(self, saved: &Interface) -> Interface {
+        let mut shown = saved.clone();
+        if let Some(mode) = self.mode {
+            shown.appearance_mode = mode;
+        }
+        if let Some(light) = self.light {
+            shown.light_theme = light;
+        }
+        if let Some(dark) = self.dark {
+            shown.dark_theme = dark;
+        }
+        shown
+    }
+}
+
+/// The theme picks of the open Preferences window, which the whole app shows until OK, Apply or Cancel (#25942).
+/// `None` when it is closed.
+pub(super) fn theme_preview(app: &PhotocraftApp) -> Option<ThemePreview> {
+    let doc = app.framework.dialogs.get::<PrefsDialog>()?.doc.as_ref()?;
+    let (picks, saved) = (theme_picks(doc.draft()), doc.saved().interface());
+    Some(ThemePreview {
+        mode: picks.mode.filter(|mode| *mode != saved.appearance_mode),
+        light: picks.light.filter(|light| *light != saved.light_theme),
+        dark: picks.dark.filter(|dark| *dark != saved.dark_theme),
+    })
+}
+
+/// The draft's appearance mode and themes. Read key by key, so a draft value another row holds and the settings can't
+/// take does not stop the preview. A control client may set a name from before theme ids, which saving reads as its id.
+fn theme_picks(draft: &SettingsDraft) -> ThemePreview {
+    let theme = |key: &str| draft.get::<String>(key).map(|name| photocraft_engine::prefs::theme_ids::id_of(&name));
+    ThemePreview { mode: draft.get("interface.appearanceMode"), light: theme("interface.lightTheme"), dark: theme("interface.darkTheme") }
 }
 
 /// The grid, slice, transparency and Large Tabs values a memoized document area shows while Preferences is open.
@@ -380,7 +452,8 @@ pub fn open_preferences(app: &mut PhotocraftApp, section: &str) {
         }
     };
     let host = Arc::clone(app.framework.host());
-    let doc = doc.pages(preference_pages(host.lang())).rules(rules(app.ctx())).custom_page("cursors");
+    let custom = PrefsCustom::new(app, false);
+    let doc = doc.pages(pages_with_agents(host.lang(), &custom, &host)).rules(rules(app.ctx())).custom_page("cursors");
     // Agents reach the desktop app only; the web build shows the settings it had before as rows.
     #[cfg(not(target_arch = "wasm32"))]
     let doc = doc.custom_page(super::custom_rows::AGENTS_PAGE);
@@ -388,7 +461,6 @@ pub fn open_preferences(app: &mut PhotocraftApp, section: &str) {
     doc.relabel(&host);
     let mut state = PreferencesState::default();
     state.selected = section.to_string();
-    let custom = PrefsCustom::new(app, false);
     let saved_rev = app.session.prefs.rev();
     let words = Arc::new(Words::from_i18n(Arc::clone(crate::i18n::framework_i18n()), host.lang()));
     let dialog = PrefsDialog {
@@ -396,14 +468,30 @@ pub fn open_preferences(app: &mut PhotocraftApp, section: &str) {
         state,
         saved_rev,
         labels: host.lang(),
+        host_lang: host.lang(),
         words,
         custom,
         pick: None,
+        grid_pair: None,
         range_alert: None,
         no_copy_ticked: false,
         edits: Vec::new(),
     };
     app.framework.dialogs.open(dialog);
+}
+
+/// [`preference_pages`] with the settings the Agents page draws in this app, for the search.
+fn pages_with_agents(lang: Lang, custom: &PrefsCustom, host: &Host) -> Vec<PageInfo> {
+    let pages = preference_pages(lang);
+    // The web build shows that page's settings as rows.
+    #[cfg(not(target_arch = "wasm32"))]
+    let pages = pages
+        .into_iter()
+        .map(|page| if page.id == super::custom_rows::AGENTS_PAGE { page.settings(custom.agents_settings(host.app().name)) } else { page })
+        .collect();
+    #[cfg(target_arch = "wasm32")]
+    let _ = (custom, host);
+    pages
 }
 
 pub(crate) fn preference_pages(lang: craft::i18n::Lang) -> Vec<PageInfo> {
@@ -416,7 +504,9 @@ pub(crate) fn preference_pages(lang: craft::i18n::Lang) -> Vec<PageInfo> {
                     .search_words([Word::plain("AI Integrations")])
             }
             // Cursors draws its own rows, so Search needs their words to find it by a setting (#19430).
-            StandardPage::Cursors => page.info().search_words(super::custom_rows::CURSORS_SEARCH_WORDS.iter().copied()),
+            StandardPage::Cursors => {
+                page.info().search_words(super::custom_rows::CURSORS_SEARCH_WORDS.iter().copied()).settings(super::custom_rows::cursors_settings())
+            }
             _ => page.info(),
         })
         .collect();
@@ -505,6 +595,9 @@ pub(crate) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if let Some(dialog) = app.framework.dialogs.get_mut::<PrefsDialog>() {
         batches.append(&mut dialog.edits);
         picked = dialog.pick.take();
+        if let Some((request, doc)) = picked.as_ref().zip(dialog.doc.as_ref()) {
+            dialog.grid_pair = super::custom_rows::grid_pair_for(doc.draft(), &request.key);
+        }
         range_alert = dialog.range_alert.take().or(range_alert);
         no_copy_warning = std::mem::take(&mut dialog.no_copy_ticked).then(|| dialog.id());
     } else {
@@ -530,16 +623,34 @@ pub(crate) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if ctx.data_mut(|data| data.remove_temp::<bool>(super::custom_rows::reset_warning_dialogs_id())).unwrap_or(false) {
         crate::dialogs::alerts::ask_reset_warning_dialogs(app);
     }
+    if ctx.data_mut(|data| data.remove_temp::<bool>(super::custom_rows::reset_preferences_on_quit_id())).unwrap_or(false) {
+        crate::dialogs::alerts::ask_reset_preferences_on_quit(app);
+    }
     if let Some((key, color)) = crate::color_picker_ui::answer_for_window(app, PickWindow::Preferences)
-        && let Some(doc) = app.framework.dialogs.get_mut::<PrefsDialog>().and_then(|d| d.doc.as_mut())
+        && let Some(dialog) = app.framework.dialogs.get_mut::<PrefsDialog>()
+        && let Some(doc) = dialog.doc.as_mut()
     {
-        // The Guides, Grid & Slices colour rows draw themselves, so the window's own colour rule does not cover them: the
-        // answer goes to the draft as the row's `#rrggbb`, as the window writes its colour rows.
-        let [r, g, b, _] = Rgba::from(color).0;
-        doc.draft_mut().set(&key, &Rgba::rgb(r, g, b).to_hex());
-        // Select Custom Color… (#25946): the picked colour is the one Custom applies, and Custom is chosen.
-        if key == super::custom_rows::CANVAS_CUSTOM {
-            doc.draft_mut().set(super::custom_rows::CANVAS_COLOR, &"custom");
+        use super::custom_rows::{CANVAS_COLOR, CANVAS_CUSTOM, grid_color_picked, grid_pair_for};
+
+        let next = match grid_pair_for(doc.draft(), &key) {
+            Some(shown) => {
+                let next = grid_color_picked(ctx, doc.draft_mut(), &key, dialog.grid_pair.take().unwrap_or(shown), color);
+                dialog.grid_pair = next.as_ref().and_then(|request| grid_pair_for(doc.draft(), &request.key));
+                next
+            }
+            None => {
+                // Custom colour rows use the same `#rrggbb` text as the window's own colour rows.
+                let [r, g, b, _] = Rgba::from(color).0;
+                doc.draft_mut().set(&key, &Rgba::rgb(r, g, b).to_hex());
+                // Select Custom Color… (#25946): the picked colour is the one Custom applies, and Custom is chosen.
+                if key == CANVAS_CUSTOM {
+                    doc.draft_mut().set(CANVAS_COLOR, &"custom");
+                }
+                None
+            }
+        };
+        if let Some(request) = next {
+            crate::color_picker_ui::open_for_window(app, PickWindow::Preferences, request);
         }
         ctx.request_repaint();
     }
@@ -558,6 +669,10 @@ pub(crate) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
 #[cfg(test)]
 #[path = "../reset_warning_dialogs_tests.rs"]
 mod reset_warning_dialogs_tests;
+
+#[cfg(test)]
+#[path = "../reset_preferences_on_quit_tests.rs"]
+mod reset_preferences_on_quit_tests;
 
 #[cfg(test)]
 #[path = "no_copy_warning_tests.rs"]
@@ -668,6 +783,10 @@ mod grid_live_preview_tests;
 #[path = "transparency_live_preview_tests.rs"]
 mod transparency_live_preview_tests;
 
+#[cfg(test)]
+#[path = "theme_live_preview_tests.rs"]
+mod theme_live_preview_tests;
+
 /// The params Define Custom Shape runs with: the path targeted in the Paths panel, if any.
 fn custom_shape_params(app: &PhotocraftApp) -> Value {
     match crate::menus::targeted_custom_shape_path(app) {
@@ -691,7 +810,6 @@ mod interface_show_menu_colors_tests;
 #[cfg(test)]
 mod language_preview_tests {
     use super::*;
-    use craft::i18n::{Folder, matcher::Matcher};
     use craft::ui::patterns::preferences::list_pages;
 
     #[test]
