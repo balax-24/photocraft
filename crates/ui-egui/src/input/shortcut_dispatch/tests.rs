@@ -530,6 +530,9 @@ fn every_displayed_shortcut_dispatches_from_where_focus_usually_is_for(place: Pl
         if !live {
             continue;
         }
+        // Read again for each press: an earlier one may have changed an entry's state, as Hide Layers does for Merge
+        // Down (#27146).
+        let items = crate::menus::menu_rows(h.state());
         let chord = Chord::parse(&sc).unwrap_or_else(|_| panic!("{id}: unparsable {sc}"));
         // A press the focused component holds (the Layers rows' stacking and visibility keys)
         // is the component's and reaches no app command.
@@ -1435,6 +1438,10 @@ fn legacy_channel_keys_follow_cmyk_lab_and_grayscale() {
         let pressed: Vec<&str> = keys.iter().map(|(key, _)| *key).collect();
         let fired = legacy_channel_fired(true, mode, json!({}), &pressed);
         for ((key, want), log) in keys.iter().zip(&fired) {
+            // A Mac keeps ⌘` for itself (`legacy_channel_keys_mac_tests`).
+            if cfg!(target_os = "macos") && *key == "Cmd+`" {
+                continue;
+            }
             assert_eq!(log, &[want.to_string()], "{mode} {key} with the box on");
         }
     }
