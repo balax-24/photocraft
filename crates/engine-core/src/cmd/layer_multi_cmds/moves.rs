@@ -108,6 +108,15 @@ pub(crate) fn move_layers(doc: &mut Document, before: &Document, moves: &[(Layer
     refresh_moved_mockups(doc, &ids, false)
 }
 
+/// [`move_layers`] of one layer, for an edit that moves it as part of its step: a loose layer moved past the canvas grows
+/// it, as `layer.translate` does. Returns the canvas's shift for [`crate::artboard_cmds::follow_shift`].
+pub(crate) fn move_layer_fitting(doc: &mut Document, before: &Document, id: LayerId, dx: i32, dy: i32) -> Result<(i32, i32)> {
+    move_layers_wrapped(doc, before, &[(id, dx, dy)], None)?;
+    let shift = crate::artboard_cmds::fit_canvas_for_moved_layers(doc, &[id]);
+    refresh_moved_mockups(doc, &[id], doc.bounds() != before.bounds() || shift != (0, 0))?;
+    Ok(shift)
+}
+
 /// [`move_layers`]. `wrap` is the canvas when View › Pattern Preview is on: raster pixels and
 /// linked masks on those layers that leave it come back on the opposite edge. `dx`/`dy` stay raw.
 pub(crate) fn move_layers_wrapped(doc: &mut Document, before: &Document, moves: &[(LayerId, i32, i32)], wrap: Option<photocraft_geom::Rect>) -> Result<()> {
@@ -300,7 +309,7 @@ pub fn translate(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `layer.setPosition`: moves the layer (the named one, else the active one) so that the `anchor`
 /// point of its bounds lands on the document point (`x`, `y`) (#11265). The bounds are the layer's
-/// pixels as stored, measured as Align does ([`crate::damage::align_bounds`]: a shape partly off
+/// own pixels, measured as Align does ([`crate::damage::align_bounds`]: a shape partly off
 /// the canvas by its whole extent, not by its render clipped to the canvas), a group's the union
 /// of its children's, with layer effects, masks and a clipping base not applied. The delta is
 /// worked out here, from the document as it is now, and the move itself is [`translate`]'s, so
